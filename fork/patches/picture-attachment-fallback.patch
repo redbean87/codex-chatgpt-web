@@ -1,0 +1,87 @@
+diff --git a/src/adapters/chatgpt-web/browser-worker.ts b/src/adapters/chatgpt-web/browser-worker.ts
+index fb36df6..9d1d643 100644
+--- a/src/adapters/chatgpt-web/browser-worker.ts
++++ b/src/adapters/chatgpt-web/browser-worker.ts
+@@ -1788,6 +1788,17 @@ export function chatGptPromptFilePayloads(
+   return files;
+ }
+ 
++/** Attachment tiles the composer shows, whatever their names read: outermost tile surfaces only. */
++export async function chatGptComposerAttachmentTileCount(form: Locator): Promise<number> {
++  return form.locator("[data-composer-attachments]:not([inert]) .composer-attachment-surface:not(.composer-attachment-surface .composer-attachment-surface)")
++    .filter({ visible: true }).count();
++}
++
++/** Whether any attachment tile still shows an upload in progress. */
++export async function chatGptComposerAttachmentsBusy(form: Locator): Promise<boolean> {
++  return await form.locator('[data-composer-attachments]:not([inert]) [role="progressbar"]').filter({ visible: true }).count() > 0;
++}
++
+ /**
+  * Insert `value` at the caret of an already-resolved ChatGPT composer, returning whether the edit
+  * was applied. Runs inside the page, so it may reference only globals and its two arguments.
+@@ -3903,14 +3914,15 @@ export class ChatGptBrowserWorker {
+     return { effort: mode.displayLabel, response: CHATGPT_SMOKE_EXPECTED };
+   }
+ 
+-  private async attachFiles(page: Page, prompt: CompiledChatGptWebPrompt, abortSignal?: AbortSignal): Promise<void> {
++  private async attachFiles(page: Page, prompt: CompiledChatGptWebPrompt, abortSignal?: AbortSignal, confirmMs = 60_000): Promise<void> {
+     const files = chatGptPromptFilePayloads(prompt);
+     if (files.length === 0) return;
+     const composer = await this.activeComposer(page);
+     const composerForm = composer.locator("xpath=ancestor::form[1]");
+     const input = composerForm.locator('input[data-testid="upload-photos-input"], input[type="file"][multiple]:not([accept])');
+     await input.waitFor({ state: "attached", timeout: 20_000 });
+-    const uploads = await observeChatGptAttachmentUploads(page, files.map(file => file.name));
++    const tilesBefore = await chatGptComposerAttachmentTileCount(composerForm).catch(() => 0);
++    const uploads = await observeChatGptAttachmentUploads(page, files);
+     const previewWait = new AbortController();
+     try {
+       await withBrowserTurnAbort(input.setInputFiles(files), abortSignal);
+@@ -3918,27 +3930,41 @@ export class ChatGptBrowserWorker {
+       try {
+         const previews = files.map(async file => {
+           await chatGptAttachmentPreview(composerForm, file)
+-            .waitFor({ state: "visible", timeout: 60_000, signal: previewWait.signal });
++            .waitFor({ state: "visible", timeout: confirmMs, signal: previewWait.signal });
+           visiblePreviews++;
+         });
+-        await withBrowserTurnAbort(Promise.all([uploads.wait(abortSignal), ...previews]), abortSignal);
++        // Bounded like the previews, so an upload whose name was not recognized reaches the same fallback.
++        const uploadWait = AbortSignal.timeout(confirmMs);
++        const uploadsDone = uploads.wait(abortSignal ? AbortSignal.any([abortSignal, uploadWait]) : uploadWait)
++          // The cap only ends the wait for uploads that were never recognized; recognized ones may be slow.
++          .catch(error => error?.name === "TimeoutError" && !abortSignal?.aborted && uploads.matchedCount > 0
++            ? uploads.wait(abortSignal) : Promise.reject(error));
++        await withBrowserTurnAbort(Promise.all([uploadsDone, ...previews]), abortSignal);
+       } catch (error) {
+         uploads.throwIfFailed();
+         if (abortSignal?.aborted || !(error instanceof Error) || error.name !== "TimeoutError") throw error;
+         const alerts = (await page.locator('[role="alert"]').allInnerTexts().catch(() => []))
+           .map(text => text.replace(/\s+/g, " ").trim())
+           .filter(Boolean);
+-        throw new ChatGptWebAdapterError(
++        // The names could not be matched, but ChatGPT shows one tile per file, no error and no upload
++        // failure was observed: the send gate below decides, since ChatGPT keeps Send disabled until
++        // its own uploads finish. Fewer tiles than files, an alert, a tile still uploading or a failed
++        // upload, including one whose name was not recognized, still fail.
++        const tilesConfirmed = alerts.length === 0 && uploads.strayFailure === undefined
++          && !await chatGptComposerAttachmentsBusy(composerForm).catch(() => true)
++          && await chatGptComposerAttachmentTileCount(composerForm).catch(() => -1) - tilesBefore === files.length;
++        if (!tilesConfirmed) throw new ChatGptWebAdapterError(
+           `The launcher recognized ${visiblePreviews}/${files.length} attachment previews. `
+           + `ChatGPT confirmed ${uploads.completedCount}/${files.length} uploads. `
+           + "Check the attachments in the ChatGPT tab before retrying."
+-          + (alerts.length > 0 ? ` ChatGPT: ${alerts.join(" | ")}` : ""),
++          + (alerts.length > 0 ? ` ChatGPT: ${alerts.join(" | ")}` : "")
++          + (uploads.strayFailure ? ` An unrecognized upload failed (${uploads.strayFailure}).` : ""),
+           { status: 502, errorType: "server_error", code: "chatgpt_attachment_unconfirmed", retryable: false },
+         );
+       }
+       uploads.throwIfFailed();
+       const send = composerForm.locator(CHATGPT_SEND_BUTTON_SELECTOR);
+-      const deadline = Date.now() + 60_000;
++      const deadline = Date.now() + confirmMs;
+       while (Date.now() < deadline) {
+         abortSignal?.throwIfAborted();
+         if (await send.isEnabled().catch(() => false)) return;

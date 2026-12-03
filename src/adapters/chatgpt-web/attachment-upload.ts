@@ -4,17 +4,24 @@ import { chatGptAttachmentNamePattern } from "../../chatgpt-ui/composer";
 import { ChatGptWebAdapterError } from "./adapter-error";
 
 /** Observe only processing requests for files attached by this turn, on its owned frame. */
-export async function observeChatGptAttachmentUploads(page: Page, names: string[]) {
+export async function observeChatGptAttachmentUploads(page: Page, names: ReadonlyArray<string | { name: string; mimeType?: string }>) {
   const session = await page.context().newCDPSession(page);
   const origin = new URL(page.url()).origin;
   const { frameTree } = await session.send("Page.getFrameTree").catch(async error => {
     await session.detach().catch(() => {});
     throw error;
   });
-  const expected = names.map(name => ({ name, pattern: chatGptAttachmentNamePattern(name) }));
+  const expected = names.map(entry => {
+    const file = typeof entry === "string" ? { name: entry } : entry;
+    return { name: file.name, pattern: chatGptAttachmentNamePattern(file.name, file.mimeType?.startsWith("image/")) };
+  });
   const matchExpectedName = (candidate: unknown): string | undefined =>
     typeof candidate === "string" ? expected.find(entry => entry.pattern.test(candidate))?.name : undefined;
   const completed = new Set<string>();
+  const matched = new Set<string>();
+  // Upload requests whose file_name matched nothing expected, with the first HTTP failure among them.
+  const strays = new Set<string>();
+  let strayFailure: string | undefined;
   const creations = new Set<string>();
   const streams = new Map<string, { name: string; fileId?: string; decoder: StringDecoder; pending: string; buffered?: string[]; activation?: Promise<void> }>();
   let failure: Error | undefined;
@@ -70,11 +77,13 @@ export async function observeChatGptAttachmentUploads(page: Page, names: string[
     let body;
     try { body = JSON.parse(event.request.postData ?? ""); } catch { return; }
     const matchedName = matchExpectedName(body?.file_name);
-    if (!matchedName) return;
+    if (!matchedName) { strays.add(event.requestId); return; }
+    matched.add(matchedName);
     if (creation) { creations.add(event.requestId); return; }
     streams.set(event.requestId, { name: matchedName, fileId: body.file_id, decoder: new StringDecoder("utf8"), pending: "", buffered: [] });
   };
   const onResponse = (event: any) => {
+    if (strays.has(event.requestId) && event.response.status >= 400) strayFailure ??= `HTTP ${event.response.status}`;
     if (creations.has(event.requestId)) {
       if (!disposed && (event.response.status < 200 || event.response.status >= 300)) {
         fail(`file creation HTTP ${event.response.status}`, event.response.status);
@@ -140,6 +149,10 @@ export async function observeChatGptAttachmentUploads(page: Page, names: string[
   try { await session.send("Network.enable"); } catch (error) { await dispose(); throw error; }
   return {
     get completedCount() { return completed.size; },
+    /** Expected files whose upload requests were seen at all. */
+    get matchedCount() { return matched.size; },
+    /** First HTTP failure of an upload request that matched no expected name. */
+    get strayFailure() { return strayFailure; },
     throwIfFailed: () => { if (failure) throw failure; },
     wait: (signal?: AbortSignal) => new Promise<void>((yes, no) => {
       const abort = () => no(signal?.reason ?? new DOMException("Upload observation aborted", "AbortError"));

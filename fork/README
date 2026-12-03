@@ -49,6 +49,12 @@ Upstream files the fork touches, and why each touch is unavoidable:
     HK3         fork/patches/code-fence-language.patch, independent of routing.
                 See "Code-fence patch".
 
+  src/chatgpt-ui/composer.ts, src/adapters/chatgpt-web/attachment-upload.ts, optional patches
+    HK5, HK6, HK7
+                fork/patches/picture-attachment-{name,observer,fallback}.patch,
+                independent of routing. See "Picture attachment patches". HK7 edits
+                browser-worker.ts as well, next to HK3.
+
 Nothing else changes: not package.json, not the request schema, not
 src/chatgpt-session.ts (upstream's assertNewChatPage stays strict; the project
 page is checked by the fork's own assertSurface).
@@ -241,6 +247,76 @@ its own commit, fork-hook-check verifies it as applied or cleanly applicable, an
 it appears in no routing hook. Its regression tests and the three fixtures they
 need live in fork/tests/code-fence-language.test.ts and fork/fixtures/; without the
 patch applied those tests skip.
+
+
+Picture attachment patches (HK5, HK6, HK7)
+------------------------------------------
+
+Symptom: every consult with a picture failed with chatgpt_attachment_unconfirmed ("The launcher
+recognized 0/N attachment previews. ChatGPT confirmed 0/N uploads.") while all N thumbnails sat in the
+composer, no error banner shown and ChatGPT's own send button enabled.
+
+Cause, captured live on 2026-12-03 (6.2.1): ChatGPT re-encodes a PNG and renames it. The bridge attaches
+codex-input-image-1.png; the composer tile's accessible name and its thumbnail alt text read
+codex-input-image-1.webp, and so do the file_name fields of POST /backend-api/files and
+/backend-api/files/process_upload_stream. Upstream matches the original extension only (its name pattern
+already tolerates ChatGPT's "(timestamp)" suffix, not a changed extension), so neither the preview wait
+nor the upload observer ever matched, and after 60 s the turn failed without pressing send.
+
+  HK5  composer.ts, picture-attachment-name.patch
+       chatGptAttachmentNamePattern(name, anyImageExtension): for a picture the extension may be any
+       common image extension; the stem and the "(1)"/"(timestamp)" suffix still have to match, so
+       codex-input-image-1 never matches -10 or -2. chatGptAttachmentPreview passes the flag for
+       image/* files. Text files (skills as files) stay exact.
+  HK6  attachment-upload.ts, picture-attachment-observer.patch
+       observeChatGptAttachmentUploads also takes {name, mimeType} entries (bare names keep working)
+       and applies the same rule to the upload requests' file_name.
+  HK7  browser-worker.ts, picture-attachment-fallback.patch
+       attachFiles passes the files to the observer, and when the 60 s confirmation window ends
+       without a name match it falls back to ChatGPT's own state: the number of visible attachment
+       tiles added by this turn equals the number of files, no tile shows an upload in progress,
+       no [role=alert] is on the page, no upload failure or upload-limit response was observed (an HTTP
+       error on an upload request whose name was not recognized counts too), and then the existing send gate waits (60 s) for ChatGPT's
+       send button to enable before the turn goes on. Fewer tiles than files, an alert, an HTTP error
+       on an owned upload, the upload-limit message and a send button that never enables still fail
+       (chatgpt_attachment_unconfirmed / chatgpt_attachment_upload_failed / upload_quota_exceeded).
+       attachFiles gained a trailing confirmMs = 60_000 parameter so tests do not wait a minute.
+
+Tests: fork/tests/attachment-recognition.test.ts (name matrix without a browser; the DOM cases need
+CHATGPT_DOM_TEST_BROWSER=<chrome binary>, as upstream's attachment tests do). Without the patches applied
+they skip. When upstream ships its own fix, drop the patches and the registry entries together.
+
+
+Running the fork next to the installed app
+------------------------------------------
+
+The installed Codex Web GPT app supervises its own daemon on config.json's port (17841) from its
+signed, integrity-checked runtime (~/.codex-chatgpt-web/versions/<ver>-<arch>; the launcher rebuilds that
+directory from the app bundle whenever a file differs) and ignores config.json's runtimeCommand, which
+only the launchd service and the Codex hooks use. So that daemon, and the helper it spawns, cannot be
+swapped for fork code in place. What does work, and is how the picture fix was verified from a scratch
+copy of this branch, is a second daemon built from the fork checkout, using the running app only as the
+browser (the launcher host). The app must be running and signed in.
+
+  1. In the checkout (here, or ~/tools/codex-chatgpt-web after pulling):
+         bun install --frozen-lockfile
+         fork/bin/fork-bridge-check build-helper
+     That writes <checkout>/.launcher-runtime/fork-browser-helper.cjs. Rebuild after every pull.
+  2. A home directory for the second daemon, with a copy of ~/.codex-chatgpt-web/config.json (mode 0600)
+     changed in two fields: "port" (any free port other than 17841) and "brokerSocketPath" (a socket path
+     inside the new home, under 100 characters). Keep browserHost, browserHostDescriptorPath (it must stay
+     the real ~/.codex-chatgpt-web/runtime/launcher-browser.json) and controlToken as they are.
+  3. Start it:
+         bun <checkout>/src/cli.ts --home <new home> serve
+     HK4 names the fork helper for launcher turns because the file from step 1 exists; the daemon's log
+     shows [chatgpt-web-helper] lines and `ps` shows the helper as
+     "Codex Web GPT ... <checkout>/.launcher-runtime/fork-browser-helper.cjs".
+  4. Send consults (with the x-fm-chatgpt-project header as before) to that port instead of 17841.
+     The app's own daemon on 17841 keeps serving Codex and stays upstream.
+
+To keep it running, wrap step 3 in a launchd job of its own; that is a change to the machine and is left
+to the operator. Making 17841 itself fork code would need a launcher built from this
+checkout (`bun run app:package`) installed over the app; that was not attempted.
 
 
 Private configuration
