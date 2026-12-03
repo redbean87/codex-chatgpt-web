@@ -202,4 +202,20 @@ describe("fork patches", () => {
     commitAll(root, "sneaky");
     expect(checkHooks({ root, base, hooks: [HOOK], patches: [PATCH] }).failed).toBe(true);
   });
+
+  test("keeps the base diff limited when two patches share one target (both reversals count)", () => {
+    const { root, base } = fixture();
+    const SECOND: PatchSpec = { id: "P2", patch: "p2.patch", target: "src/a.ts" };
+    write(root, "fork/patches/p1.patch", PATCH_TEXT);
+    write(root, "fork/patches/p2.patch", [
+      "diff --git a/src/a.ts b/src/a.ts", "--- a/src/a.ts", "+++ b/src/a.ts", "@@ -7,3 +7,3 @@",
+      " function run() {", "-  const id = 1;", "+  const id = 10;", "   return id;", "",
+    ].join("\n"));
+    write(root, "src/a.ts", SOURCE.replace("const y = 2;", "const y = 20;").replace("const id = 1;", "const id = 10;"));
+    const both = checkHooks({ root, base, hooks: [], patches: [PATCH, SECOND] });
+    expect(both.lines.join("\n")).not.toContain("FAIL");
+    expect(both.lines.join("\n")).toContain("P1: patch is applied");
+    expect(both.lines.join("\n")).toContain("P2: patch is applied");
+    expect(both.lines.join("\n")).toContain("upstream-owned files differ only by registered hooks and patches");
+  });
 });

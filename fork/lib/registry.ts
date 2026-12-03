@@ -163,4 +163,24 @@ export const PATCHES: PatchSpec[] = [
     patch: "code-fence-language.patch",
     target: WORKER,
   },
+  {
+    // HK5-HK7: ChatGPT re-encodes a picture (PNG becomes WebP) and renames it, so upstream's exact
+    // extension match recognized no picture and every picture turn failed chatgpt_attachment_unconfirmed.
+    // HK5 lets a picture's extension vary in the composer tile match, HK6 does the same for the upload
+    // observer, HK7 passes the files to it and, when names still cannot be matched, falls back on timeout to
+    // one visible tile per file plus ChatGPT's own send button. Independent of project routing.
+    id: "HK5",
+    patch: "picture-attachment-name.patch",
+    target: "src/chatgpt-ui/composer.ts",
+  },
+  {
+    id: "HK6",
+    patch: "picture-attachment-observer.patch",
+    target: "src/adapters/chatgpt-web/attachment-upload.ts",
+  },
+  {
+    id: "HK7",
+    patch: "picture-attachment-fallback.patch",
+    target: WORKER,
+  },
 ];

@@ -24,6 +24,6 @@ describe("fork registry", () => {
     const ids = [...HOOKS.map(hook => hook.id), ...PATCHES.map(patch => patch.id)];
     expect(new Set(ids).size).toBe(ids.length);
     expect(HOOKS.some(hook => hook.id === "HK3")).toBe(false);
-    expect(PATCHES.map(patch => patch.id)).toEqual(["HK3"]);
+    expect(PATCHES.map(patch => patch.id)).toEqual(["HK3", "HK5", "HK6", "HK7"]);
   });
 });

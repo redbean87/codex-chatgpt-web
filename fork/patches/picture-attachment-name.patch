@@ -1,0 +1,31 @@
+diff --git a/src/chatgpt-ui/composer.ts b/src/chatgpt-ui/composer.ts
+index 4354984..0782819 100644
+--- a/src/chatgpt-ui/composer.ts
++++ b/src/chatgpt-ui/composer.ts
+@@ -21,15 +21,23 @@ function escapeRegExp(value: string): string {
+  * extension (e.g. `codex-input-image-1(20261124-215438).png`). Match the exact filename or that
+  * deduplicated variant without colliding with adjacent numbered attachments.
+  */
+-export function chatGptAttachmentNamePattern(fileName: string): RegExp {
++export function chatGptAttachmentNamePattern(fileName: string, anyImageExtension = false): RegExp {
+   const dot = fileName.lastIndexOf(".");
+   const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+   const ext = dot > 0 ? fileName.slice(dot) : "";
+-  return new RegExp(`^${escapeRegExp(stem)}(?:\\s*\\(\\d[\\d-]*\\))?${escapeRegExp(ext)}$`);
++  // 2026-12-03: ChatGPT re-encodes an uploaded picture (PNG becomes WebP) and renames it to match, so
++  // the tile's accessible name, its image alt text and the upload request's file_name all carry the
++  // converted extension (`codex-input-image-1.png` is shown and uploaded as `codex-input-image-1.webp`).
++  // For pictures only the extension may differ; the stem and any deduplication suffix still must match.
++  const imageExtensions = "png|jpe?g|webp|gif|avif|heic|heif|bmp|tiff?";
++  const extension = anyImageExtension && new RegExp(`^\\.(?:${imageExtensions})$`, "i").test(ext)
++    ? `\\.(?:${imageExtensions})`
++    : escapeRegExp(ext);
++  return new RegExp(`^${escapeRegExp(stem)}(?:\\s*\\(\\d[\\d-]*\\))?${extension}$`);
+ }
+ 
+ export function chatGptAttachmentPreview(form: Locator, file: { name: string; mimeType: string }): Locator {
+-  const namePattern = chatGptAttachmentNamePattern(file.name);
++  const namePattern = chatGptAttachmentNamePattern(file.name, file.mimeType.startsWith("image/"));
+   let preview = form.getByRole("group", { name: namePattern }).and(form.locator(":not([inert]):not([inert] *)"))
+     .or(form.locator('.composer-attachment-surface:is(button, [role="button"]):not([inert]):not([inert] *)')
+       .and(form.getByRole("button", { name: namePattern })));

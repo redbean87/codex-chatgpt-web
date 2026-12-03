@@ -273,9 +273,13 @@ export function checkHooks(options: CheckOptions): CheckResult {
         for (const file of changed) {
           const baseContent = git(root, ["show", `${base}:${file}`]).stdout;
           let current = readFileSync(join(root, file), "utf8");
-          for (const spec of patches.filter(patch => patch.target === file)) {
-            const state = patchState(root, spec);
-            if (state.state === "applied") current = state.unpatched!;
+          // Several patches may share a target: take each applied one off the content the previous
+          // reversal left (last registered first), not off the file again, or only the last reversal counts.
+          for (const spec of patches.filter(patch => patch.target === file).reverse()) {
+            if (patchState(root, spec).state !== "applied") continue;
+            const reverted = applyInScratch(join(root, "fork", "patches", spec.patch), spec.target, current, true);
+            if (reverted === undefined) problems.push(`${file} (${spec.id} cannot be reversed on top of the other patches)`);
+            else current = reverted;
           }
           const diff = diffText(baseContent, current);
           const expectedAdded = registered
